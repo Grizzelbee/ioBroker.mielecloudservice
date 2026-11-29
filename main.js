@@ -67,22 +67,10 @@ class Mielecloudservice extends utils.Adapter {
             connectionErrorHandlingInProgress = true;
             try {
                 switch (events.readyState) {
-                    case 0:
-                        {
-                            // CONNECTING
-                            adapter.log.info(
-                                `SSE is trying to reconnect but it seems this won't work. So trying myself by closing and reinitializing.`,
-                            );
-                            events.close();
-                            while (events.readyState === 0) {
-                                const randomDelay =
-                                    Math.pow(events.sseErrors, 2) * 1000 + Math.floor(Math.random() * 1000);
-                                timeouts.getEvents = setTimeout(() => {
-                                    adapter.initSSE();
-                                    adapter.log.info(`Still trying to connect...`);
-                                }, randomDelay);
-                            }
-                        }
+                    case 0: // CONNECTING
+                        // The EventSource reconnects on its own. Closing it here would end its retries
+                        // and leave the adapter disconnected until the watchdog steps in.
+                        adapter.log.info(`SSE connection is reconnecting automatically.`);
                         break;
                     case 1: // OPEN
                         adapter.log.info(`SSE connection is still open or open again. Doing nothing.`);
@@ -107,6 +95,11 @@ class Mielecloudservice extends utils.Adapter {
      * Initialize new EventSource and handle all occurring events
      */
     initSSE() {
+        // Never keep a pending error handler or a second connection alive
+        clearTimeout(timeouts.reconnectDelay);
+        if (events) {
+            events.close();
+        }
         // Initialize new EventSource
         events = this.getEventSource();
 
@@ -162,11 +155,13 @@ class Mielecloudservice extends utils.Adapter {
             events.sseErrors++;
             this.setState('info.connection', false, true);
             this.log.debug(`Received error message by SSE: ${JSON.stringify(event)}`);
-            const randomDelay = Math.pow(events.sseErrors, 2) * 1000 + Math.floor(Math.random() * 1000);
+            // capped at one minute, so a long outage can't push the handler arbitrarily far into the future
+            const randomDelay = Math.min(Math.pow(events.sseErrors, 2), 60) * 1000 + Math.floor(Math.random() * 1000);
             if (Object.prototype.hasOwnProperty.call(timeouts, 'reconnectDelay')) {
                 clearTimeout(timeouts.reconnectDelay);
             }
-            this.log.warn(
+            // the EventSource retries every few seconds while the connection is down: warn only once
+            this.log[events.sseErrors === 1 ? 'warn' : 'debug'](
                 `An ${typeof event.message != 'undefined' ? `error (#${events.sseErrors}) occurred (${event.message})` : 'undefined error occurred'}. Handling it in ${randomDelay / 1000} seconds to give it a chance to solve itself.`,
             );
             timeouts.reconnectDelay = setTimeout(
