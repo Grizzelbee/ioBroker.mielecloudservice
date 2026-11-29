@@ -16,6 +16,69 @@ let events;
 let auth;
 let connectionErrorHandlingInProgress = false;
 
+// explanations for the errors the event stream can break with, checked in this order
+const DISCONNECT_REASONS = [
+    {
+        pattern: /other side closed/,
+        text: 'the connection was closed by the remote side (Miele API or a network device in between)',
+    },
+    { pattern: /ECONNRESET/, text: 'the connection was reset by the remote side' },
+    {
+        pattern: /ECONNABORTED/,
+        text: 'the connection was aborted on this host (operating system or network interface)',
+    },
+    {
+        pattern: /ENOTFOUND|EAI_AGAIN/,
+        text: 'the name of the Miele API could not be resolved (DNS or internet connection)',
+    },
+    {
+        pattern: /ENETUNREACH|EHOSTUNREACH|ENETDOWN/,
+        text: 'the network is unreachable (check the internet connection)',
+    },
+    { pattern: /ECONNREFUSED/, text: 'the connection was refused' },
+    { pattern: /ETIMEDOUT|timeout/i, text: 'timeout, no answer from the network or the Miele API' },
+    { pattern: /certificate|CERT_/i, text: 'the TLS certificate was not accepted' },
+];
+const HTTP_REASONS = {
+    401: 'the access token was rejected',
+    403: 'access denied',
+    429: 'too many requests (rate limit)',
+};
+
+/**
+ * Describes why the event stream was interrupted
+ *
+ * @param event {object} error event of the EventSource, with the error text and, if available, the HTTP status code
+ * @returns {string} readable reason, followed by the original error text in brackets
+ */
+function describeDisconnect(event) {
+    if (event.code) {
+        const fallback = event.code >= 500 ? 'server error of the Miele API' : 'the request was not accepted';
+        return `HTTP ${event.code}, ${HTTP_REASONS[event.code] || fallback} [${event.message}]`;
+    }
+    // the EventSource reports no text if the server finished the response regularly
+    if (!event.message) {
+        return 'the Miele API ended the event stream';
+    }
+    const known = DISCONNECT_REASONS.find(reason => reason.pattern.test(event.message));
+    return known ? `${known.text} [${event.message}]` : event.message;
+}
+
+/**
+ * @param ms {number} duration in milliseconds
+ * @returns {string} the duration as text
+ */
+function formatDuration(ms) {
+    const seconds = Math.round(ms / 1000);
+    if (seconds < 60) {
+        return `${seconds} s`;
+    }
+    if (seconds < 3600) {
+        return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+    }
+    return `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+}
+
 // Load your modules here, e.g.:
 class Mielecloudservice extends utils.Adapter {
     /**
@@ -29,6 +92,39 @@ class Mielecloudservice extends utils.Adapter {
         this.on('ready', this.onReady.bind(this));
         this.on('stateChange', this.onStateChange.bind(this));
         this.on('unload', this.onUnload.bind(this));
+        // time the current SSE connection was opened, null while disconnected
+        this.connectedSince = null;
+        // {start, cause, lastKind} while the SSE connection is interrupted
+        this.outage = null;
+    }
+
+    /**
+     * Logs why the SSE connection is interrupted: one warning per outage, another one if the reason changes
+     *
+     * @param reason {string} readable reason of the interruption
+     */
+    logDisconnect(reason) {
+        // the error text in brackets may vary between attempts, so only the explanation is compared
+        const kind = reason.replace(/ \[.*\]$/, '');
+        if (!this.outage) {
+            let details = '';
+            if (this.connectedSince) {
+                details = ` after ${formatDuration(Date.now() - this.connectedSince)}`;
+                if (auth && auth.ping) {
+                    details += ` (last sign of life ${formatDuration(Date.now() - auth.ping.getTime())} ago)`;
+                }
+            }
+            this.log.warn(
+                `Connection to the Miele API ${this.connectedSince ? 'lost' : 'failed'}${details}. Cause: ${reason}. Reconnecting automatically.`,
+            );
+            this.outage = { start: Date.now(), cause: reason, lastKind: kind };
+        } else {
+            this.log[kind === this.outage.lastKind ? 'debug' : 'warn'](
+                `Still no connection to the Miele API after ${formatDuration(Date.now() - this.outage.start)}. Cause: ${reason}.`,
+            );
+            this.outage.lastKind = kind;
+        }
+        this.connectedSince = null;
     }
 
     /**
@@ -70,13 +166,13 @@ class Mielecloudservice extends utils.Adapter {
                     case 0: // CONNECTING
                         // The EventSource reconnects on its own. Closing it here would end its retries
                         // and leave the adapter disconnected until the watchdog steps in.
-                        adapter.log.info(`SSE connection is reconnecting automatically.`);
+                        adapter.log.debug(`SSE connection is reconnecting automatically.`);
                         break;
                     case 1: // OPEN
-                        adapter.log.info(`SSE connection is still open or open again. Doing nothing.`);
+                        adapter.log.debug(`SSE connection is still open or open again. Doing nothing.`);
                         break;
                     case 2: // CLOSED
-                        adapter.log.info(`SSE connection has been closed. Trying to reinitialize.`);
+                        adapter.log.debug(`SSE connection has been closed. Trying to reinitialize.`);
                         adapter.initSSE();
                         break;
                     default:
@@ -108,9 +204,17 @@ class Mielecloudservice extends utils.Adapter {
          * It occurs when an SSE connection has been established
          */
         events.onopen = () => {
-            this.log.info(
-                `Server Sent Events-Connection has been ${events.sseErrors === 0 ? 'established' : 'reestablished'} @Miele-API.`,
-            );
+            if (this.outage) {
+                this.log.info(
+                    `Server Sent Events-Connection has been reestablished @Miele-API after ${formatDuration(Date.now() - this.outage.start)}. Cause of the interruption: ${this.outage.cause}.`,
+                );
+                this.outage = null;
+            } else {
+                this.log.info(`Server Sent Events-Connection has been established @Miele-API.`);
+            }
+            this.connectedSince = Date.now();
+            // a fresh connection has not sent a ping yet, don't let the watchdog judge it by an old one
+            auth.ping = new Date();
             this.setState('info.connection', true, true);
             events.sseErrors = 0;
         };
@@ -155,14 +259,21 @@ class Mielecloudservice extends utils.Adapter {
             events.sseErrors++;
             this.setState('info.connection', false, true);
             this.log.debug(`Received error message by SSE: ${JSON.stringify(event)}`);
+            // set only for an error event sent by the API itself, then the connection stays open
+            // @ts-expect-error data is not part of the ErrorEvent type of the EventSource
+            const apiError = event.data;
+            if (apiError) {
+                this.log.warn(`The Miele API reported an error: ${String(apiError).slice(0, 300)}`);
+            } else {
+                this.logDisconnect(describeDisconnect(event));
+            }
             // capped at one minute, so a long outage can't push the handler arbitrarily far into the future
             const randomDelay = Math.min(Math.pow(events.sseErrors, 2), 60) * 1000 + Math.floor(Math.random() * 1000);
             if (Object.prototype.hasOwnProperty.call(timeouts, 'reconnectDelay')) {
                 clearTimeout(timeouts.reconnectDelay);
             }
-            // the EventSource retries every few seconds while the connection is down: warn only once
-            this.log[events.sseErrors === 1 ? 'warn' : 'debug'](
-                `An ${typeof event.message != 'undefined' ? `error (#${events.sseErrors}) occurred (${event.message})` : 'undefined error occurred'}. Handling it in ${randomDelay / 1000} seconds to give it a chance to solve itself.`,
+            this.log.debug(
+                `Checking the SSE connection (error #${events.sseErrors}) in ${randomDelay / 1000} seconds.`,
             );
             timeouts.reconnectDelay = setTimeout(
                 (adapter, events) => {
@@ -298,10 +409,17 @@ class Mielecloudservice extends utils.Adapter {
                         this.log.info(`Initializing SSE watchdog.`);
                         timeouts.watchdog = setInterval(() => {
                             const testValue = new Date();
-                            if (testValue.getTime() - auth.ping.getTime() >= mieleConst.WATCHDOG_TIMEOUT) {
-                                this.log.info(
-                                    `Watchdog detected ping failure. Last ping occurred over a minute ago. Trying to handle.`,
-                                );
+                            const silence = testValue.getTime() - auth.ping.getTime();
+                            if (silence >= mieleConst.WATCHDOG_TIMEOUT) {
+                                if (this.outage) {
+                                    this.log.info(
+                                        `Watchdog opens a new connection, still interrupted: ${this.outage.lastKind}.`,
+                                    );
+                                } else {
+                                    this.logDisconnect(
+                                        `the watchdog received no ping for ${formatDuration(silence)} and no error was reported`,
+                                    );
+                                }
                                 this.setState('info.connection', false, true);
                                 events.close();
                                 this.initSSE();

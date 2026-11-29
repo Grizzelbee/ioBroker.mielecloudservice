@@ -126,6 +126,7 @@ If you like to get a deeper understanding or need a raw-value translation please
  -->
 ### **WORK IN PROGRESS**
 * (bueste) Fix: After a server side disconnect the SSE connection stayed closed until the watchdog reconnected it 5 to 10 minutes later
+* (bueste) Enh: The log now states why the SSE connection was lost, after which time, and how long the interruption lasted
 
 ### 6.5.12 (2025-09-01)
 * (grizzelbee) Upd: Dependencies got updated
