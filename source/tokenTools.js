@@ -163,7 +163,7 @@ module.exports.getAccessToken = async function (adapter, clientId, clientSecret,
             };
 
             axios
-                .post(mieleConst.ENDPOINT_TOKEN_NEW, data, options)
+                .post(mieleConst.ENDPOINT_AUTHTOKEN, data, options)
                 .then(response => {
                     adapter.log.debug(`Got data from token request: ${JSON.stringify(response.data)}`);
                     response.data.obtained=new Date().getTime();
@@ -279,7 +279,7 @@ module.exports.getTokenSetObj = async function (adapter) {
                                     resolve(refreshedTokenSet);
                                 })
                                 .catch(error => {
-                                    adapter.log.error(`Unable to refreshTokenSet: ${JSON.stringify(error)}`);
+                                    adapter.log.error(`Unable to refreshTokenSet: ${error.message || error}`);
                                     reject(error);
                                 });
                         } else {
@@ -366,7 +366,7 @@ module.exports.refreshTokenSet = async function (adapter, tokenSet) {
 
     adapter.log.debug(`Doing axios request to refresh tokens: ${postData}`);
     try {
-        const result = await axios.post(mieleConst.ENDPOINT_TOKEN_NEW, postData, { headers });
+        const result = await axios.post(mieleConst.ENDPOINT_AUTHTOKEN, postData, { headers });
         adapter.log.debug(`Raw-Token refresh message from server: ${JSON.stringify(result.data)}`);
 
         const newToken = result.data;
@@ -405,7 +405,7 @@ module.exports.refreshTokenSet = async function (adapter, tokenSet) {
                 case 401:
                     throw new Error('Unauthorized - refresh token expired or client authentication failed.');
                 case 429:
-                    adapter.log.warn(`Endpoint: [${mieleConst.ENDPOINT_TOKEN_NEW}] is currently rate limited.`);
+                    adapter.log.warn(`Endpoint: [${mieleConst.ENDPOINT_AUTHTOKEN}] is currently rate limited.`);
                     break;
                 default:
                     adapter.log.warn(`Unexpected status ${status} when refreshing token.`);

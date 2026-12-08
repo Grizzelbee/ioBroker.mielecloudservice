@@ -17,8 +17,7 @@ const mieleConst = require('./mieleConst.js');
 const mieleTools = require('./mieleTools.js');
 const flatted = require('flatted');
 const knownDevices = {}; // structure of _knownDevices{deviceId: {name:'', icon:'', deviceFolder:''}, ... }
-const queuedMessage = {};
-let delayTimeOut;
+const delayTimeOuts = {};
 
 /**
  * checkConfig
@@ -294,7 +293,7 @@ async function sendAPIRequest(adapter, auth, Endpoint, Method, payload) {
                             {
                                 const device = Endpoint.split('/', 3).pop();
                                 adapter.log.debug(
-                                    `The API returned http-error 400: ${error.response.data.message} for device: [${knownDevices[device].name} (${device})].`,
+                                    `The API returned http-error 400: ${error.response.data.message} for device: [${knownDevices[device]?.name} (${device})].`,
                                 );
                                 reject(error.response.data.message);
                             }
@@ -416,13 +415,14 @@ module.exports.splitMieleDevices = async function (adapter, mieleDevices, tokenS
             if (Date.now() - knownDevices[mieleDevice].lastMessage < adapter.config.messageDelay) {
                 adapter.log.debug(`Too many messages in a short period. Discarding message.`);
                 // queue message
+                const queuedMessage = {};
                 queuedMessage.device = mieleDevice;
                 queuedMessage.ident = mieleDevices[mieleDevice].ident;
                 queuedMessage.state = mieleDevices[mieleDevice].state;
                 // kill running timeout
-                clearTimeout(delayTimeOut);
+                clearTimeout(delayTimeOuts[mieleDevice]);
                 // start new timeout
-                delayTimeOut = setTimeout(
+                delayTimeOuts[mieleDevice] = setTimeout(
                     async queuedMessage => {
                         await createIdentTree(adapter, `${queuedMessage.device}.IDENT`, queuedMessage.ident);
                         await createStateTree(
@@ -446,13 +446,6 @@ module.exports.splitMieleDevices = async function (adapter, mieleDevices, tokenS
         } else {
             await createIdentTree(adapter, `${mieleDevice}.IDENT`, mieleDevices[mieleDevice].ident);
             await createStateTree(adapter, mieleDevice, mieleDevices[mieleDevice], mieleDevices[mieleDevice].state);
-            await mieleTools.getMieleFillingLevels(adapter, tokenSet, mieleDevice)
-                .then(fillingLevels => {
-                    adapter.log.debug(`Received fillingLevels: ${fillingLevels}`);
-                })
-                .catch(err => {
-                    adapter.log.warn(`getMieleFillingLevels crashed with error: [${err}]`);
-                })
         }
     }
 };
@@ -468,7 +461,7 @@ module.exports.splitMieleDevices = async function (adapter, mieleDevices, tokenS
  */
 module.exports.addProgramsToDevice = async function (adapter, auth, mieleDevice) {
     // query supported programs of this device if needed
-    if (Object.prototype.hasOwnProperty.call(knownDevices[mieleDevice], 'programs')) {
+    if (Object.prototype.hasOwnProperty.call(knownDevices[mieleDevice] || { programs: [] }, 'programs')) {
         adapter.log.debug(
             `Programs for device ${knownDevices[mieleDevice].name} are already registered. Skipping Query.`,
         );
@@ -1327,7 +1320,11 @@ async function createStateEstimatedEndTime(adapter, path, currentDeviceState) {
         estimatedEndTime.setMinutes(
             now.getMinutes() + (currentDeviceState.remainingTime[0] * 60 + currentDeviceState.remainingTime[1]),
         );
-        const timeToShow = estimatedEndTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const timeToShow = estimatedEndTime.toLocaleTimeString(adapter.config.locale, {
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23',
+        });
         await createROState(
             adapter,
             `${path}.estimatedEndTime`,
@@ -2378,22 +2375,23 @@ async function createTime(adapter, path, description, value, role) {
  * @param {any} value value of the datapoint
  */
 function createOrExtendObject(adapter, id, objData, value) {
-    if (typeof value === 'undefined' || value === -32768 || value === null) {
+    const isState = objData.type === 'state';
+    if (isState && (typeof value === 'undefined' || value === -32768 || value === null)) {
         adapter.log.debug(`createOrExtendObject: no valid value (${value}) given for [${id}] - skipping...`);
         return;
     }
     adapter.getObject(id, function (err, oldObj) {
         if (!err && oldObj) {
             if (objData.common.name === oldObj.common.name) {
-                adapter.setState(id, value, true);
+                isState && adapter.setState(id, value, true);
             } else {
                 adapter.extendObject(id, objData, () => {
-                    adapter.setState(id, value, true);
+                    isState && adapter.setState(id, value, true);
                 });
             }
         } else {
             adapter.setObjectNotExists(id, objData, () => {
-                adapter.setState(id, value, true);
+                isState && adapter.setState(id, value, true);
             });
         }
     });

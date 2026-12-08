@@ -28,7 +28,9 @@ class Mielecloudservice extends utils.Adapter {
             name: 'mielecloudservice',
         });
         this.on('ready', this.onReady.bind(this));
-        this.on('stateChange', this.onStateChange.bind(this));
+        this.on('stateChange', (id, state) => {
+            this.onStateChange(id, state).catch(err => this.log.error(`Error handling ${id}: ${err}`));
+        });
         this.on('message', this.onMessage.bind(this));
         this.on('unload', this.onUnload.bind(this));
 
@@ -188,11 +190,12 @@ class Mielecloudservice extends utils.Adapter {
      * @returns {EventSource} the new EventSource connection
      */
     getEventSource(tokenSet) {
-        return new EventSource(mieleConst.BASE_URL + mieleConst.ENDPOINT_EVENTS, {
+        return new EventSource(mieleConst.BASE_URL + mieleConst.ENDPOINT_EVENTS.replace('LANG', this.config.locale), {
             fetch: (input, init) =>
                 fetch(input, {
                     ...init,
                     headers: {
+                        ...init?.headers,
                         Authorization: `${tokenSet.token_type} ${tokenSet.access_token}`,
                         Accept: 'text/event-stream',
                         'Accept-Language': this.config.locale,
@@ -203,54 +206,31 @@ class Mielecloudservice extends utils.Adapter {
     }
 
     /**
-     * does the SSE connection error handling in case an error is reported by the server
-     *
-     * @param adapter {object} link to the current adapter instance
-     * @param events  {object} link to the current EventSource connection
+     * Closes the current SSE connection and opens a new one with a valid token.
+     * Retries with increasing delay (max. 5 minutes) until it succeeds.
      */
-    async doSSEErrorHandling(adapter, events) {
-        if (connectionErrorHandlingInProgress) {
-            adapter.log.info(`SSE connection error handling already in progress.`);
-        } else {
-            connectionErrorHandlingInProgress = true;
-            try {
-                switch (events.readyState) {
-                    case 0:
-                        {
-                            // CONNECTING
-                            adapter.log.info(
-                                `SSE is trying to reconnect but it seems this won't work. So trying myself by closing and reinitializing.`,
-                            );
-                            events.close();
-                            while (events.readyState === 0) {
-                                adapter._sseErrors++;
-                                const randomDelay =
-                                    Math.pow(adapter._sseErrors, 2) * 1000 + Math.floor(Math.random() * 1000);
-                                timeouts.getEvents = setTimeout(async () => {
-                                    await adapter.initSSE(tokenTools.getTokenSetObj(adapter));
-                                    adapter.log.info(`Still trying to connect...`);
-                                }, randomDelay);
-                            }
-                        }
-                        break;
-                    case 1: // OPEN
-                        adapter.log.info(`SSE connection is still open or open again. Doing nothing.`);
-                        break;
-                    case 2: // CLOSED
-                        adapter.log.info(`SSE connection has been closed. Trying to reinitialize.`);
-                        await adapter.initSSE(tokenTools.getTokenSetObj(adapter));
-                        adapter.log.info(`SSE connection reinitialized.`);
-                        break;
-                    default:
-                        adapter.log.warn(
-                            `SSE readyState should be [0,1,2] but has an illegal state(${events.readyState}).`,
-                        );
-                        break;
-                }
-            } finally {
-                connectionErrorHandlingInProgress = false;
-            }
+    scheduleReconnect() {
+        if (this._stopping || timeouts.reconnectDelay) {
+            return;
         }
+        if (events) {
+            events.close();
+        }
+        this._sseErrors++;
+        const delay = Math.min(this._sseErrors ** 2 * 1000, 300000) + Math.floor(Math.random() * 1000);
+        this.log.info(`Reconnecting SSE in ${Math.round(delay / 1000)} seconds (attempt #${this._sseErrors}).`);
+        timeouts.reconnectDelay = setTimeout(async () => {
+            delete timeouts.reconnectDelay;
+            try {
+                const tokenSet = await tokenTools.getTokenSetObj(this);
+                if (!this._stopping) {
+                    this.initSSE(tokenSet);
+                }
+            } catch (err) {
+                this.log.warn(`SSE reconnect failed: ${err}`);
+                this.scheduleReconnect();
+            }
+        }, delay);
     }
 
     /**
@@ -298,6 +278,10 @@ class Mielecloudservice extends utils.Adapter {
      */
     initSSE(tokenSet) {
         // Initialize new EventSource
+        if (events) {
+            events.close();
+        }
+        this._lastPing = Date.now();
         events = this.getEventSource(tokenSet);
 
         /**
@@ -356,7 +340,7 @@ class Mielecloudservice extends utils.Adapter {
         this.log.info(`Registering for 'Ping' events at Miele API.`);
         events.addEventListener(mieleConst.PING, event => {
             this.log.debug(`Received PING message by SSE: ${JSON.stringify(event.data)}`);
-            tokenSet.ping = new Date().getTime();
+            this._lastPing = Date.now();
         });
 
         /**
@@ -364,32 +348,11 @@ class Mielecloudservice extends utils.Adapter {
          * It occurs when the Miele-API detects an error
          */
         events.addEventListener(mieleConst.ERROR, event => {
-            this._sseErrors++;
             this.setState('info.connection', false, true).catch(err => {
                 this.log.error(`Setting the connection-info crashed with error: ${err}`);
             });
-            this.log.debug(`Received error message by SSE: ${JSON.stringify(event)}`);
-            let randomDelay = Math.pow(this._sseErrors, 2) * 1000 + Math.floor(Math.random() * 1000);
-            if (Object.prototype.hasOwnProperty.call(timeouts, 'reconnectDelay')) {
-                clearTimeout(timeouts.reconnectDelay);
-            }
-            this.log.warn(
-                `An ${typeof event.message != 'undefined' ? `error (#${this._sseErrors}) occurred (${event.message})` : 'undefined error occurred'}. Handling it in ${randomDelay / 1000} seconds to give it a chance to solve itself.`,
-            );
-            timeouts.reconnectDelay = setTimeout(
-                (adapter, events) => {
-                    this._sseErrors++;
-                    randomDelay = Math.pow(adapter._sseErrors, 2) * 1000 + Math.floor(Math.random() * 1000);
-                    // @ts-expect-error Property 'reconnectInterval' does not exist on type 'Event'.
-                    event.reconnectInterval = randomDelay;
-                    this.doSSEErrorHandling(adapter, events).catch(err => {
-                        adapter.log.error(`Error during doSSEErrorHandling: ${err}`);
-                    });
-                },
-                randomDelay,
-                this,
-                events,
-            );
+            this.log.debug(`SSE connection error: ${event.message || 'stream closed by server'}`);
+            this.scheduleReconnect();
         });
     }
 
@@ -423,7 +386,7 @@ class Mielecloudservice extends utils.Adapter {
                 adapter.log.debug(`Devices as received from Miele: ${JSON.stringify(devices)}`);
                 auth.ping = new Date();
                 // processDeviceInfos
-                mieleTools.splitMieleDevices(adapter, devices, auth).catch(err => {
+                mieleTools.splitMieleDevices(adapter, devices || {}, auth).catch(err => {
                     adapter.log.warn(`splitMieleDevices crashed with error: [${err}]`);
                 });
                 timeouts.actionsDelay = setTimeout(async function () {
@@ -444,30 +407,9 @@ class Mielecloudservice extends utils.Adapter {
                             });
                         adapter.log.debug(`Actions: ${JSON.stringify(actions)}`);
                         // processDeviceActions
-                        mieleTools.splitMieleActionsMessage(adapter, actions).catch(err => {
+                        mieleTools.splitMieleActionsMessage(adapter, actions || {}).catch(err => {
                             adapter.log.warn(`splitMieleActionsMessage crashed with error: [${err}]`);
                         });
-
-                        const fillingLevels = await mieleTools
-                            .getMieleFillingLevels(adapter, auth, knownDevices[keys[n]].API_ID)
-                            .catch(error => {
-                                adapter.log.info(`FillingLevels-Error: ${JSON.stringify(error)}`);
-                            });
-                        adapter.log.debug(`Actions: ${JSON.stringify(fillingLevels)}`);
-
-                        const failureDetails = await mieleTools
-                            .getMieleFailureDetails(adapter, auth, knownDevices[keys[n]].API_ID)
-                            .catch(error => {
-                                adapter.log.info(`FailureDetails-Error: ${JSON.stringify(error)}`);
-                            });
-                        adapter.log.debug(`Actions: ${JSON.stringify(failureDetails)}`);
-
-                        const rooms = await mieleTools
-                            .getMieleRooms(adapter, auth, knownDevices[keys[n]].API_ID)
-                            .catch(error => {
-                                adapter.log.info(`Rooms-Error: ${JSON.stringify(error)}`);
-                            });
-                        adapter.log.debug(`Actions: ${JSON.stringify(rooms)}`);
                     }
                 }, 1000);
             },
@@ -504,38 +446,47 @@ class Mielecloudservice extends utils.Adapter {
     }
 
     /**
-     *
-     * @param {object} adapter
-     * @param {tokenSet} tokenSet
-     * @returns {Promise<void>}
+     * checks every 5 minutes whether pings are missing
      */
-    async SseWatchDog(adapter, tokenSet) {
-        /**
-         * code for watchdog
-         * -> check every 5 minutes whether pings are missing
-         */
-        adapter.log.info(`Initializing SSE watchdog.`);
+    SseWatchDog() {
+        this.log.info(`Initializing SSE watchdog.`);
         timeouts.watchdog = setInterval(() => {
-            if (new Date().getTime() - new Date(tokenSet.ping).getTime() >= mieleConst.WATCHDOG_TIMEOUT) {
-                adapter.log.info(
-                    `Watchdog detected ping failure. Last ping occurred over five minutes ago (${new Date(tokenSet.ping).toLocaleString()}). Trying to handle by reinitiating the SSE connection.`,
-                );
-                adapter.setState('info.connection', false, true);
-                events.close();
-                adapter.initSSE(tokenSet);
+            if (Date.now() - this._lastPing >= mieleConst.WATCHDOG_TIMEOUT) {
+                this.log.info(`Watchdog detected ping failure. Reinitiating the SSE connection.`);
+                this.setState('info.connection', false, true);
+                this.scheduleReconnect();
             }
         }, mieleConst.WATCHDOG_TIMEOUT);
     }
+
+    /**
+     * stops all timers and the SSE connection
+     */
+    stopConnections() {
+        for (const key of Object.keys(timeouts)) {
+            clearTimeout(timeouts[key]);
+            delete timeouts[key];
+        }
+        if (events) {
+            events.close();
+        }
+    }
+
     /**
      * Is called when databases are connected and adapter received configuration.
      */
     async onReady() {
+        // onReady runs again after a new authentication - drop old timers and connections first
+        this.stopConnections();
         // Reset the connection indicator during startup
         await this.setState('info.connection', false, true);
         // test whether adapter config is valid
-        await mieleTools.checkConfig(this, this.config).catch(() => {
+        try {
+            await mieleTools.checkConfig(this, this.config);
+        } catch {
             this.terminate('Terminating adapter due to invalid configuration.', 11);
-        });
+            return;
+        }
         if (fakeRequests) {
             await this.performFakeRequest();
         } else {
@@ -544,7 +495,7 @@ class Mielecloudservice extends utils.Adapter {
                 .then(tokenSet => {
                     if (this.config.sse) {
                         this.initSSE(tokenSet);
-                        this.SseWatchDog(this, tokenSet);
+                        this.SseWatchDog();
                     } else {
                         this.log.info(
                             `Requesting data from Miele API using time based polling every ${this.config.pollInterval * this.config.pollUnit} Seconds.`,
@@ -567,18 +518,13 @@ class Mielecloudservice extends utils.Adapter {
      * @param callback  {function} callback function to be called after clean up
      */
     async onUnload(callback) {
+        this._stopping = true;
         try {
             // Here you must clear all timeouts or intervals that may still be active
             this.unsubscribeObjects('*');
             this.unsubscribeStates('*');
             await this.setState('info.connection', false, true);
-            for (const [key] of Object.entries(timeouts)) {
-                this.log.debug(`Clearing ${key} interval.`);
-                clearInterval(timeouts[key]);
-            }
-            if (events) {
-                events.close();
-            }
+            this.stopConnections();
             callback();
         } catch (e) {
             this.log.error(`Error during unload: ${e.message} - ${e.stack}`);
@@ -592,7 +538,7 @@ class Mielecloudservice extends utils.Adapter {
      * @param id    {string} the state's id
      * @param state {object} the state's object
      */
-    async onStateChange(id, state) {
+    async onStateChange(id, state, isRetry = false) {
         if (state) {
             // The state was changed
             // this.log.info(`state ${id} changed: ${state.val} (ack = ${state.ack})`);
@@ -634,7 +580,7 @@ class Mielecloudservice extends utils.Adapter {
                             : mieleConst.STOP_SUPERCOOLING;
                         break;
                     case 'startTime':
-                        payload.startTime = typeof state.val === 'string' ? state.val.split(':') : [0, 0];
+                        payload.startTime = typeof state.val === 'string' ? state.val.split(':').map(Number) : [0, 0];
                         break;
                     case 'VentilationStep':
                         payload.ventilationStep = state.val;
@@ -657,7 +603,7 @@ class Mielecloudservice extends utils.Adapter {
                         state.val ? (payload.powerOn = true) : (payload.powerOff = true);
                         break;
                     case 'LastActionResult':
-                        break;
+                        return;
                     default:
                         payload.programId = typeof action == 'string' ? Number.parseInt(action) : 0;
                         endpoint = mieleConst.ENDPOINT_PROGRAMS.replace('LANG', this.config.locale);
@@ -669,8 +615,9 @@ class Mielecloudservice extends utils.Adapter {
                         this.setState(`${device}.ACTIONS.LastActionResult`, 'Okay!', true);
                     })
                     .catch(async error => {
-                        await this.setState(`${device}.ACTIONS.LastActionResult`, error, true);
-                        if (error.startsWith('401')) {
+                        const message = String(error?.message || error);
+                        await this.setState(`${device}.ACTIONS.LastActionResult`, message, true);
+                        if (!isRetry && message.startsWith('401')) {
                             // Use the synchronized refresh so this joins any refresh that may
                             // already be in flight (e.g. triggered by another concurrent
                             // onStateChange or SSE-init) instead of firing an independent
@@ -680,7 +627,7 @@ class Mielecloudservice extends utils.Adapter {
                             await tokenTools
                                 .refreshTokenSetSynchronized(this, tokenSet)
                                 .then(async () => {
-                                    await this.onStateChange(id, state);
+                                    await this.onStateChange(id, state, true);
                                 })
                                 .catch(err => {
                                     this.log.error(`Error during refreshTokenSet: ${err} - Aborting action.`);
