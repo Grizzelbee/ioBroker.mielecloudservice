@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "mielecloudservice",
-    "version": "6.5.12",
+    "version": "7.0.0",
     "news": {
       "6.5.12": {
         "en": "Upd: Dependencies got updated\nUpd: some Dev-Dependencies got removed as told by MCM1957",
@@ -147,6 +147,7 @@
     "connectionType": "cloud",
     "dataSource": "push",
     "tier": 2,
+    "messagebox": true,
     "adminUI": {
       "config": "json"
     },
@@ -194,7 +195,7 @@
     ],
     "globalDependencies": [
       {
-        "admin": ">=7.6.17"
+        "admin": ">=7.6.20"
       }
     ],
     "dependencies": [
@@ -209,12 +210,15 @@
     }
   },
   "native": {
-    "Client_secret": "",
-    "Miele_pwd": "",
-    "Miele_account": "",
-    "Client_ID": "",
     "locale": "de",
-    "oauth2_vg": "de-DE",
+    "Client_ID": "",
+    "Client_secret": "",
+    "access_token": "",
+    "access_token_expiry": 0,
+    "refresh_token": "",
+    "refresh_token_expiry": 0,
+    "tokenType": "",
+    "obtained": 0,
     "pollInterval": 120,
     "pollUnit": 60,
     "sse": true,
@@ -223,11 +227,13 @@
   },
   "encryptedNative": [
     "Client_secret",
-    "Miele_pwd"
+    "access_token",
+    "refresh_token"
   ],
   "protectedNative": [
     "Client_secret",
-    "Miele_pwd"
+    "access_token",
+    "refresh_token"
   ],
   "objects": [],
   "instanceObjects": [

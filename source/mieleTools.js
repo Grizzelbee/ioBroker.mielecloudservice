@@ -1,41 +1,36 @@
+//@ts-check
 'use strict';
+
+/**
+ * @typedef {import("../lib/adapter-config")._AdapterConfig} AdapterConfig
+ * @typedef {import('./types.mieleCloudService').tokenSet} tokenSet
+ * @typedef {import('./types.miele').actionsMsg} actionsMsg
+ * @typedef {import('./types.miele').identMsg} identMsg
+ * @typedef {import('./types.miele').stateMsg} stateMsg
+ * @typedef {import('./types.miele').deviceMsg} deviceMsg
+ * @typedef {import('./types.miele').deviceMsg} devicesMsg
+ */
 
 // required files to load
 const axios = require('axios');
-const oauth = require('axios-oauth-client');
-const mieleConst = require('../source/mieleConst.js');
+const mieleConst = require('./mieleConst.js');
+const mieleTools = require('./mieleTools.js');
 const flatted = require('flatted');
-// const {error} = require("@iobroker/adapter-dev/build/util");
 const knownDevices = {}; // structure of _knownDevices{deviceId: {name:'', icon:'', deviceFolder:''}, ... }
-const queuedMessage = {};
-let delayTimeOut;
+const delayTimeOuts = {};
 
 /**
  * checkConfig
  *
  * tests the given adapter config whether it is valid
  *
- * @param adapter link to the adapter instance
- * @param {object} config link to the adapters' configuration
- * @param {object} config.Client_ID Miele API client-ID of the user as given by Miele
- * @param config.Client_secret Miele API client-secret of the user as given by Miele
- * @param config.Miele_account Miele-account of the user like used in the Miele-APP usually his eMail
- * @param config.Miele_pwd personal Miele-pwd of the user like used in the Miele-APP
- * @param config.oauth2_vg Miele oauth2_vg of the user (country of miele account)
- * @param config.locale    locale the API responds in
- * @returns true if config is valid. false if config is invalid
+ * @param {object} adapter link to the adapter instance
+ * @param {AdapterConfig} config link to the adapters' configuration
+ * @returns {Promise<boolean>} true if config is valid. false if config is invalid
  */
 module.exports.checkConfig = async function (adapter, config) {
     return new Promise((resolve, reject) => {
         let configIsValid = true;
-        if ('' === config.Miele_account) {
-            adapter.log.warn('Miele account is missing.');
-            configIsValid = false;
-        }
-        if ('' === config.Miele_pwd) {
-            adapter.log.warn('Miele password is missing.');
-            configIsValid = false;
-        }
         if ('' === config.Client_ID) {
             adapter.log.warn('Miele API client ID is missing.');
             configIsValid = false;
@@ -48,10 +43,6 @@ module.exports.checkConfig = async function (adapter, config) {
             adapter.log.warn('Locale is missing.');
             configIsValid = false;
         }
-        if ('' === config.oauth2_vg) {
-            adapter.log.warn('OAuth2_vg is missing.');
-            configIsValid = false;
-        }
         if (configIsValid) {
             resolve(configIsValid);
         } else {
@@ -61,112 +52,62 @@ module.exports.checkConfig = async function (adapter, config) {
 };
 
 /**
- * Function APIGetAccessToken
+ * generateRandomString
  *
- * logs in into Miele Cloud API and requests an OAuth2 Access token
+ * generates a random string of given length out of A-Z, a-z, 0-9
  *
- * @param adapter link to the adapter instance
- * @param {object} config link to the adapters' configuration
- * @param config.Client_ID Miele API client-ID of the user as given by Miele
- * @param config.Client_secret Miele API client-secret of the user as given by Miele
- * @param config.Miele_account Miele-account of the user like used in the Miele-APP usually his eMail
- * @param config.Miele_pwd personal Miele-pwd of the user like used in the Miele-APP
- * @param config.oauth2_vg Miele oauth2_vg of the user (country of miele account)
- * @param config.locale    locale the API responds in
- * @param iteration    count of API login attempts
- * @returns OAuth2 token
+ * @param digits {number} length of the random string to generate
+ * @returns {Promise<string>}
  */
-module.exports.getAuth = async function (adapter, config, iteration) {
-    // eslint-disable-next-line no-async-promise-executor
-    return new Promise(async (resolve, reject) => {
-        adapter.log.info(`Login attempt #${iteration} @Miele-API`);
-        //@ts-expect-error - axios.create() is not a function
-        const getOwnerCredentials = await oauth.client(axios.create(), {
-            url: mieleConst.BASE_URL + mieleConst.ENDPOINT_TOKEN,
-            grant_type: 'password',
-            client_id: config.Client_ID,
-            client_secret: config.Client_secret,
-            username: config.Miele_account,
-            password: config.Miele_pwd,
-            vg: config.oauth2_vg,
-        });
-        const auth = await getOwnerCredentials().catch(error => {
-            if (error.response) {
-                // The request was made and the server responded with a status code
-                // that falls out of the range of 2xx
-                switch (error.response.status) {
-                    case 401: // unauthorized
-                        adapter.log.error(
-                            'Error: Unable to authenticate user! Your credentials seem to be invalid. Please double check and fix them.',
-                        );
-                        adapter.log.warn('Credentials used for login:');
-                        adapter.log.warn(`options Miele_account: [${config.Miele_account}]`);
-                        adapter.log.warn(`options Miele_Password: [${config.Miele_pwd}]`);
-                        adapter.log.warn(`options Client_ID: [${config.Client_ID}]`);
-                        adapter.log.warn(`options Client_Secret: [${config.Client_secret}]`);
-                        adapter.log.warn(`options country: [${config.oauth2_vg}]`);
-                        adapter.log.error('IMPORTANT!! Mask/Delete your credentials when posting your log online!');
-                        reject(`Terminating adapter due to inability to authenticate.`);
-                        break;
-                    case 429: // endpoint currently not available
-                        adapter.log.warn(
-                            `Error: Endpoint: [${mieleConst.BASE_URL}${mieleConst.ENDPOINT_TOKEN}] is currently not available.`,
-                        );
-                        break;
-                    default:
-                        adapter.log.warn(
-                            `[error.response.data]: ${typeof error.response.data === 'object' ? '' : error.response.data}`,
-                        );
-                        adapter.log.warn(
-                            `[error.response.status]: ${typeof error.response.status === 'object' ? '' : error.response.status}`,
-                        );
-                        adapter.log.warn(
-                            `[error.response.headers]: ${typeof error.response.headers === 'object' ? '' : error.response.headers}`,
-                        );
-                        break;
-                }
-            } else if (error.request) {
-                // The request was made but no response was received
-                // `error.request` is an instance of XMLHttpRequest in the browser and an instance of
-                // http.ClientRequest in node.js
-                adapter.log.warn(
-                    `[error.request]: ${typeof error.request === 'object' ? 'The request was made but no response was received' : error.request}`,
-                );
-                adapter.log.warn(error);
-            } else {
-                // Something happened in setting up the request that triggered an Error
-                adapter.log.warn(error.message);
-            }
-            const randomDelay = 1000 * mieleConst.RESTART_TIMEOUT + iteration * 1000 + Math.floor(Math.random() * 1000);
-            adapter.log.info(`Login attempt wasn't successful. Connection retry in ${randomDelay / 1000} Seconds.`);
-            setTimeout(function () {
-                resolve(exports.getAuth(adapter, config, iteration + 1));
-            }, randomDelay);
-        });
-        if (auth) {
-            auth.expiryDate = new Date();
-            auth.ping = new Date();
-            auth.expiryDate.setSeconds(auth.expires_in);
-            adapter.log.info(`Access token expires on: ${auth.expiryDate.toLocaleString()}`);
-            adapter.setState('info.connection', true, true);
-            resolve(auth);
-        }
-    });
+module.exports.generateRandomString = async function (digits) {
+    let result = '';
+    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const charactersLength = characters.length;
+    for (let i = 0; i < digits; i++) {
+        result += characters.charAt(Math.floor(Math.random() * charactersLength));
+    }
+    return result;
 };
 
 /**
- * refreshMieleData
  *
  * polls the miele cloud API to refresh the device data
  *
  * @param adapter {object} link to the adapter instance
- * @param auth {object}  OAuth2 object containing required credentials
+ * @param auth {tokenSet}  OAuth2 object containing required credentials
  */
-module.exports.refreshMieleDevices = async function (adapter, auth) {
+module.exports.getMieleDevices = async function (adapter, auth) {
     try {
-        return await sendAPIRequest(adapter, auth, `v1/devices/?language=${adapter.config.locale}`, 'GET', '');
+        return await sendAPIRequest(
+            adapter,
+            auth,
+            mieleConst.ENDPOINT_DEVICES.replace('LANG', adapter.config.locale),
+            'GET',
+            '',
+        );
     } catch (error) {
         adapter.log.error(`[refreshMieleDevices] [${error}] |-> JSON.stringify(error):${JSON.stringify(error)}`);
+    }
+};
+
+/**
+ *
+ * polls the miele cloud API to get the available events on the API
+ *
+ * @param adapter {object} link to the adapter instance
+ * @param {tokenSet} auth   OAuth2 object containing required credentials
+ */
+module.exports.getMieleEvents = async function (adapter, auth) {
+    try {
+        return await sendAPIRequest(
+            adapter,
+            auth,
+            mieleConst.ENDPOINT_EVENTS.replace('LANG', adapter.config.locale),
+            'GET',
+            '',
+        );
+    } catch (error) {
+        adapter.log.error(`[getMieleEvents] [${error}] |-> JSON.stringify(error):${JSON.stringify(error)}`);
     }
 };
 
@@ -176,16 +117,108 @@ module.exports.refreshMieleDevices = async function (adapter, auth) {
  * polls the miele cloud API to refresh the device data
  *
  * @param adapter {object} link to the adapter instance
- * @param auth {object}  OAuth2 object containing required credentials
+ * @param auth {tokenSet}  OAuth2 object containing required credentials
  * @param device {string}
+ * @returns {Promise<actionsMsg>}
  */
-module.exports.refreshMieleActions = async function (adapter, auth, device) {
+module.exports.getMieleActions = async function (adapter, auth, device) {
     try {
         const result = {};
-        result[device] = await sendAPIRequest(adapter, auth, `v1/devices/${device}/actions/`, 'GET', '');
+        result[device] = await sendAPIRequest(
+            adapter,
+            auth,
+            mieleConst.ENDPOINT_ACTIONS.replace('DEVICEID', device),
+            'GET',
+            '',
+        );
         return result;
     } catch (error) {
         adapter.log.error(`[refreshMieleActions] [${error}] |-> JSON.stringify(error):${JSON.stringify(error)}`);
+    }
+};
+
+/**
+ * getMieleFillingLevels
+ *
+ * polls the miele cloud API to refresh the device filling levels
+ *
+ * @param adapter {object} link to the adapter instance
+ * @param auth {tokenSet}  OAuth2 object containing required credentials
+ * @param DEVICEID {string} ID of the device to query the filling levels for
+ */
+module.exports.getMieleFillingLevels = async function (adapter, auth, DEVICEID ) {
+    adapter.log.debug(`Received getMieleFillingLevels request...`);
+    const locale = adapter.config && adapter.config.locale ? adapter.config.locale : 'en';
+    const endpoint = mieleConst.ENDPOINT_FILLINGLEVELS.replace('DEVICEID', DEVICEID).replace('LANG', locale);
+        //`v1/devices/${DEVICEID}/fillingLevels?language=${locale}`;
+    try {
+        const result = await sendAPIRequest(adapter, auth, endpoint, 'GET', '');
+        // sendAPIRequest kann je nach Implementierung direkt response.data oder response zurückgeben
+        return result && result.data ? result.data : result;
+    } catch (error) {
+        // detailliertes Logging, speziell für 403
+        if (error.response) {
+            adapter.log.error(
+                `[getMieleFillingLevels] HTTP ${error.response.status} - ${JSON.stringify(error.response.data)}`
+            );
+            if (error.response.status === 403) {
+                adapter.log.warn(
+                    '[getMieleFillingLevels] 403 Forbidden - prüfe Token-Scopes, ob DEVICEID zum Account gehört und ob der Endpoint korrekt ist.'
+                );
+            }
+        } else {
+            adapter.log.error(`[getMieleFillingLevels] Request failed: ${error.message}`);
+        }
+        throw error;
+    }
+};
+/**
+ * getMieleFailureDetails
+ *
+ * polls the miele cloud API to refresh the device failure details
+ *
+ * @param adapter {object} link to the adapter instance
+ * @param auth {tokenSet}  OAuth2 object containing required credentials
+ * @param device {string} Id of the device to query the failure details for
+ */
+module.exports.getMieleFailureDetails = async function (adapter, auth, device) {
+    try {
+        const result = {};
+        result[device] = await sendAPIRequest(
+            adapter,
+            auth,
+            mieleConst.ENDPOINT_FAILUREDETAILS.replace('DEVICEID', device),
+            'GET',
+            '',
+        );
+        return result;
+    } catch (error) {
+        adapter.log.error(`[refreshMieleFailureDetails] [${error}] |-> JSON.stringify(error):${JSON.stringify(error)}`);
+    }
+};
+
+/**
+ * getMieleRooms
+ *
+ * polls the miele cloud API to refresh the device rooms
+ *
+ * @param adapter {object} link to the adapter instance
+ * @param auth {tokenSet}  OAuth2 object containing required credentials
+ * @param device {string} Id of the device to query the rooms for
+ */
+module.exports.getMieleRooms = async function (adapter, auth, device) {
+    try {
+        const result = {};
+        result[device] = await sendAPIRequest(
+            adapter,
+            auth,
+            mieleConst.ENDPOINT_ROOMS.replace('DEVICEID', device),
+            'GET',
+            '',
+        );
+        return result;
+    } catch (error) {
+        adapter.log.error(`[refreshMieleRooms] [${error}] |-> JSON.stringify(error):${JSON.stringify(error)}`);
     }
 };
 
@@ -193,16 +226,17 @@ module.exports.getKnownDevices = function () {
     return knownDevices;
 };
 
+
 /**
  * sendAPIRequest
  *
- * build and send a http request to the miele server
+ * build and send an http request to the miele server
  *
- * @param adapter link to the adapter instance
- * @param auth OAuth2 token object
- * @param Endpoint the URI endpoint to call
- * @param Method method to use for this request: POST or GET
- * @param payload payload for this request
+ * @param {object} adapter link to the adapter instance
+ * @param {tokenSet} auth OAuth2 token object
+ * @param {string} Endpoint the URI endpoint to call
+ * @param {string} Method method to use for this request: POST or GET
+ * @param {object} payload payload for this request
  */
 async function sendAPIRequest(adapter, auth, Endpoint, Method, payload) {
     return new Promise((resolve, reject) => {
@@ -213,6 +247,9 @@ async function sendAPIRequest(adapter, auth, Endpoint, Method, payload) {
             );
         }
         // build options object for axios
+        if (auth.access_token.startsWith('$/aes-192-')) {
+            auth.access_token = adapter.decrypt(auth.access_token);
+        }
         const options = {
             headers: {
                 Authorization: `Bearer ${auth.access_token}`,
@@ -256,16 +293,16 @@ async function sendAPIRequest(adapter, auth, Endpoint, Method, payload) {
                             {
                                 const device = Endpoint.split('/', 3).pop();
                                 adapter.log.debug(
-                                    `The API returned http-error 400: ${error.response.data.message} for device: [${knownDevices[device].name} (${device})].`,
+                                    `The API returned http-error 400: ${error.response.data.message} for device: [${knownDevices[device]?.name} (${device})].`,
                                 );
                                 reject(error.response.data.message);
                             }
                             break;
                         case 401:
                             adapter.log.error(
-                                "OAuth2 Access token has expired. This shouldn't ever happen.Please open an issue on github for that.",
+                                "OAuth2 Access token has expired. This is okay so far. Trying to refresh it.",
                             );
-                            reject('OAuth2 Access token has expired.');
+                            reject('401 - OAuth2 Access token has expired.');
                             break;
                         case 404:
                             adapter.log.info('Device/fabNumber is unknown. Disabling all actions.');
@@ -306,140 +343,17 @@ async function sendAPIRequest(adapter, auth, Endpoint, Method, payload) {
     });
 }
 
-/**
- * Test whether the auth token is going to expire within the next 24 hours
- *
- * @param {object} auth the current auth token with all it's values
- * @param auth.expiryDate the current expiry date of the token
- * @returns Returns true if the token is going to expire within the next 24 hours - false if not.
- */
-module.exports.authHasExpired = function (auth) {
-    const testValue = new Date();
-    const diffHours = (new Date(auth.expiryDate).getTime() - testValue.getTime()) / 1000 / 60;
-    return diffHours <= 24;
-};
 
-/**
- * refreshes the current access token when it is obout to expire
- *
- * @param adapter link to the adapter instance
- * @param config  link to the adapters' config
- * @param auth    link to the auth object
- * @returns returns a refreshed auth object in case of success; error object if it fails
- */
-module.exports.refreshAuthToken = async function (adapter, config, auth) {
-    adapter.log.info(`Your access token is going to expire within the next 24 hours. Trying to refresh it.`);
-    return new Promise((resolve, reject) => {
-        const options = {
-            headers: {
-                // Authorization: 'Bearer ' + auth.access_token,
-                Accept: 'application/json;charset=utf-8',
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': mieleConst.UserAgent,
-            },
-            method: 'POST',
-            data: `grant_type=refresh_token&client_id=${config.Client_ID}&client_secret=${config.Client_secret}&refresh_token=${auth.refresh_token}`,
-            dataType: 'text/plain',
-            url: mieleConst.BASE_URL + mieleConst.ENDPOINT_TOKEN,
-        };
-        //@ts-expect-error - axios.create() is not a function
-        axios(options)
-            .then(result => {
-                result = JSON.parse(flatted.stringify(result));
-                const data = result[result[0].data];
-                const newAuth = {};
-                newAuth.access_token = result[data.access_token];
-                newAuth.refresh_token = result[data.refresh_token];
-                newAuth.token_type = result[data.token_type];
-                newAuth.expires_in = data.expires_in;
-                newAuth.expiryDate = new Date();
-                newAuth.ping = new Date();
-                newAuth.expiryDate.setSeconds(data.expires_in);
-                adapter.log.debug(`NewAuth from server: ${JSON.stringify(newAuth)}`);
-                adapter.log.info(`New Access-Token expires on: [${newAuth.expiryDate.toLocaleString()}]`);
-                resolve(newAuth);
-            })
-            .catch(error => {
-                adapter.log.error(JSON.stringify(error));
-                if (error.response) {
-                    // The request was made and the server responded with a status code
-                    // that falls out of the range of 2xx
-                    switch (error.response.status) {
-                        case 401: // unauthorized
-                            adapter.log.error(
-                                'Error: Unable to authenticate user! Your credentials seem to be invalid. Please double check and fix them.',
-                            );
-                            reject(`Terminating adapter due to inability to authenticate.`);
-                            break;
-                        case 429: // endpoint currently not available
-                            adapter.log.warn(
-                                `Error: Endpoint: [${mieleConst.BASE_URL}${mieleConst.ENDPOINT_TOKEN}] is currently not available.`,
-                            );
-                            break;
-                        default:
-                            adapter.log.warn(
-                                `[error.response.data]: ${typeof error.response.data === 'object' ? '' : error.response.data}`,
-                            );
-                            adapter.log.warn(
-                                `[error.response.status]: ${typeof error.response.status === 'object' ? '' : error.response.status}`,
-                            );
-                            adapter.log.warn(
-                                `[error.response.headers]: ${typeof error.response.headers === 'object' ? '' : error.response.headers}`,
-                            );
-                            break;
-                    }
-                } else if (error.request) {
-                    // The request was made but no response was received
-                    // `error.request` is an instance of XMLHttpRequest in the browser and an instance of
-                    // http.ClientRequest in node.js
-                    adapter.log.warn(
-                        `[error.request]: ${typeof error.request === 'object' ? 'The request was made but no response was received' : error.request}`,
-                    );
-                    adapter.log.warn(error);
-                } else {
-                    // Something happened in setting up the request that triggered an Error
-                    adapter.log.warn(error.message);
-                }
-                adapter.log.info(
-                    `Refresh attempt wasn't successful. Trying again to refresh in ${mieleConst.RESTART_TIMEOUT} Seconds.`,
-                );
-                setTimeout(() => {
-                    exports.refreshAuthToken(adapter, config, auth);
-                }, 1000 * mieleConst.RESTART_TIMEOUT);
-            });
-    });
-};
-
-/**
- * Function APILogOff
- *
- * performs logoff action to the miele cloud API
- *
- * @param adapter {object} link to the adapter instance
- * @param auth {object} OAuth2 token object
- * @param token_type {string} the type of the token to invalidate
- */
-module.exports.APILogOff = async function (adapter, auth, token_type) {
-    adapter.log.debug(`[APILogOff] Invalidating access tokens.`);
-    sendAPIRequest(adapter, auth, mieleConst.ENDPOINT_LOGOUT, 'POST', { token: `${auth[token_type]}` })
-        .then(result => {
-            return result;
-        })
-        .catch(error => {
-            adapter.log.error(`[APILogOff] ${JSON.stringify(error)}`);
-            return error;
-        });
-};
 
 /**
  * send an action to the API to execute it
  *
- * @param adapter link to the adapter instance
- * @param auth the auth object
- * @param endpoint the API endpoint to call
- * @param device API-ID of the current device
- * @param payload payload to send to the API
- * @returns
+ * @param {object} adapter link to the adapter instance
+ * @param {tokenSet} auth the auth object
+ * @param {string} endpoint the API endpoint to call
+ * @param {string} device API-ID of the current device
+ * @param {object} payload payload to send to the API
+ * @returns {Promise<void>}
  */
 module.exports.executeAction = async function (adapter, auth, endpoint, device, payload) {
     return new Promise(function (resolve, reject) {
@@ -456,14 +370,12 @@ module.exports.executeAction = async function (adapter, auth, endpoint, device, 
  *
  * splits the json data received from cloud API into separate device
  *
- * @param adapter Link to the adapter instance
- * @param auth Link to the authentication object
- * @param {object} mieleDevices The whole JSON which needs to be split into devices
- * @param {object} mieleDevices.ident Indent Data of the device
- * @param {object} mieleDevices.ident.deviceIdentLabel The whole JSON which needs to be split into devices
- * @param mieleDevices.ident.deviceIdentLabel.fabNumber SerialNumber of the device
+ * @param {object} adapter Link to the adapter instance
+ * @param {devicesMsg} mieleDevices The whole JSON which needs to be split into devices
+ * @param {tokenSet} tokenSet OAuth2 token object
  */
-module.exports.splitMieleDevices = async function (adapter, auth, mieleDevices) {
+//module.exports.splitMieleDevices = async function (adapter, auth, mieleDevices) {
+module.exports.splitMieleDevices = async function (adapter, mieleDevices, tokenSet) {
     // Splits the data-package returned by the API into single devices and iterates over each single device
     for (const mieleDevice in mieleDevices) {
         if (typeof mieleDevices === 'undefined' || typeof mieleDevice === 'undefined') {
@@ -496,20 +408,21 @@ module.exports.splitMieleDevices = async function (adapter, auth, mieleDevices) 
                     type: 'object',
                 },
             };
-            await createOrExtendObject(adapter, mieleDevice, obj, null); // create base object
+            createOrExtendObject(adapter, mieleDevice, obj, null); // create base object
         }
         // device is already known
         if (adapter.config.delayedProcessing) {
             if (Date.now() - knownDevices[mieleDevice].lastMessage < adapter.config.messageDelay) {
                 adapter.log.debug(`Too many messages in a short period. Discarding message.`);
                 // queue message
+                const queuedMessage = {};
                 queuedMessage.device = mieleDevice;
                 queuedMessage.ident = mieleDevices[mieleDevice].ident;
                 queuedMessage.state = mieleDevices[mieleDevice].state;
                 // kill running timeout
-                clearTimeout(delayTimeOut);
+                clearTimeout(delayTimeOuts[mieleDevice]);
                 // start new timeout
-                delayTimeOut = setTimeout(
+                delayTimeOuts[mieleDevice] = setTimeout(
                     async queuedMessage => {
                         await createIdentTree(adapter, `${queuedMessage.device}.IDENT`, queuedMessage.ident);
                         await createStateTree(
@@ -538,15 +451,17 @@ module.exports.splitMieleDevices = async function (adapter, auth, mieleDevices) 
 };
 
 /**
+ * addProgramsToDevice
+ * queries the supported programs of a device and adds them to the knownDevices structure
  *
- * @param adapter
- * @param auth
- * @param mieleDevice
- * @returns
+ * @param {object} adapter link to the adapter instance
+ * @param {tokenSet} auth link to the tokenSet object
+ * @param {string} mieleDevice the device to query the programs for
+ * @returns {Promise<void>}
  */
 module.exports.addProgramsToDevice = async function (adapter, auth, mieleDevice) {
     // query supported programs of this device if needed
-    if (Object.prototype.hasOwnProperty.call(knownDevices[mieleDevice], 'programs')) {
+    if (Object.prototype.hasOwnProperty.call(knownDevices[mieleDevice] || { programs: [] }, 'programs')) {
         adapter.log.debug(
             `Programs for device ${knownDevices[mieleDevice].name} are already registered. Skipping Query.`,
         );
@@ -561,56 +476,77 @@ module.exports.addProgramsToDevice = async function (adapter, auth, mieleDevice)
  *
  * add selected ident data to the device tree
  *
- * @param adapter link to the adapter instance
- * @param path path where the data point is going to be created
- * @param currentDeviceIdent ident data of the device
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the data point is going to be created
+ * @param {identMsg} currentDeviceIdent ident data of the device
  */
 async function createIdentTree(adapter, path, currentDeviceIdent) {
-    await createChannelIdent(adapter, path);
-    await createString(
-        adapter,
-        `${path}.ComModFirmware`,
-        'The release version of the communication module',
-        currentDeviceIdent.xkmIdentLabel.releaseVersion,
-    );
-    await createString(
-        adapter,
-        `${path}.ComModTechType`,
-        'The technical type of the communication module',
-        currentDeviceIdent.xkmIdentLabel.techType,
-    );
-    await createString(
-        adapter,
-        `${path}.DeviceSerial`,
-        'The serial number of the device',
-        currentDeviceIdent.deviceIdentLabel.fabNumber,
-    );
-    await createString(
-        adapter,
-        `${path}.DeviceTechType`,
-        'The technical type of the device',
-        currentDeviceIdent.deviceIdentLabel.techType,
-    );
-    await createString(
-        adapter,
-        `${path}.DeviceType`,
-        currentDeviceIdent.type.key_localized,
-        currentDeviceIdent.type.value_localized,
-    );
-    await createNumber(
-        adapter,
-        `${path}.DeviceType_raw`,
-        'Device type as number',
-        currentDeviceIdent.type.value_raw,
-        '',
-        '',
-    );
-    await createString(
-        adapter,
-        `${path}.DeviceMatNumber`,
-        'The material number of the device',
-        currentDeviceIdent.deviceIdentLabel.matNumber,
-    );
+    adapter.log.debug(`createIdentTree: Input data: ${JSON.stringify(currentDeviceIdent)}`);
+    // eslint-disable-next-line no-async-promise-executor
+    return new Promise(async (resolve, reject) => {
+        await createChannelIdent(adapter, path);
+        await createString(
+            adapter,
+            `${path}.ComModFirmware`,
+            'The release version of the communication module',
+            currentDeviceIdent.xkmIdentLabel.releaseVersion,
+        ).catch(err => {
+            reject(err);
+        });
+        await createString(
+            adapter,
+            `${path}.ComModTechType`,
+            'The technical type of the communication module',
+            currentDeviceIdent.xkmIdentLabel.techType,
+        ).catch(err => {
+            reject(err);
+        });
+        await createString(
+            adapter,
+            `${path}.DeviceSerial`,
+            'The serial number of the device',
+            currentDeviceIdent.deviceIdentLabel.fabNumber,
+        ).catch(err => {
+            reject(err);
+        });
+        await createString(
+            adapter,
+            `${path}.DeviceTechType`,
+            'The technical type of the device',
+            currentDeviceIdent.deviceIdentLabel.techType,
+        ).catch(err => {
+            reject(err);
+        });
+        await createString(
+            adapter,
+            `${path}.DeviceType`,
+            currentDeviceIdent.type.key_localized,
+            currentDeviceIdent.type.value_localized,
+        ).catch(err => {
+            reject(err);
+        });
+        await createNumber(
+            adapter,
+            `${path}.DeviceType_raw`,
+            'Device type as number',
+            currentDeviceIdent.type.value_raw,
+            '',
+            '',
+        ).catch(err => {
+            reject(err);
+        });
+        await createString(
+            adapter,
+            `${path}.DeviceMatNumber`,
+            'The material number of the device',
+            currentDeviceIdent.deviceIdentLabel.matNumber,
+        ).catch(err => {
+            reject(err);
+        });
+        resolve('OK');
+    }).catch(err => {
+        adapter.log.error(`Failed to create ident-Tree: ${err}`);
+    });
 }
 
 /**
@@ -618,38 +554,10 @@ async function createIdentTree(adapter, path, currentDeviceIdent) {
  *
  * adds the current miele device states to the device tree beneath its device type folder (channel) and device Id (device)
  *
- * @param adapter link to the adapter instance
+ * @param {object} adapter link to the adapter instance
  * @param path {string} path where the device is to be created (aka deviceFolder)
- * @param currentDevice {object} the entire JSON for the current device
- * @param currentDeviceState {object} the JSON for a single device
- * @param currentDeviceState.status {object} the JSON for the status structure of a single device
- * @param currentDeviceState.status.key_localized {string} the localized name of the key
- * @param currentDeviceState.status.value_localized {string} the localized value
- * @param currentDeviceState.status.value_raw {any} the raw value
- * @param currentDeviceState.signalFailure {boolean} indicator that there is an open failure message for this device
- * @param currentDeviceState.signalInfo {boolean} indicator that there is an open Info message for this device
- * @param currentDeviceState.signalDoor {boolean} indicator that there is an open door message for this device
- * @param currentDeviceState.ProgramID {object} the JSON for the status structure of a single device
- * @param currentDeviceState.programType {object} the JSON for the status structure of a single device
- * @param currentDeviceState.programPhase {object} the JSON for the status structure of a single device
- * @param currentDeviceState.remainingTime {object} the JSON for the status structure of a single device
- * @param currentDeviceState.remoteEnable {object} the JSON for the status structure of a single device
- * @param currentDeviceState.remoteEnable.fullRemoteControl {boolean} the JSON for the status structure of a single device
- * @param currentDeviceState.remoteEnable.smartGrid {boolean} the JSON for the status structure of a single device
- * @param currentDeviceState.remoteEnable.mobileStart {boolean} the JSON for the status structure of a single device
- * @param currentDeviceState.startTime {object} the JSON for the status structure of a single device
- * @param currentDeviceState.elapsedTime {object} the JSON for the status structure of a single device
- * @param currentDeviceState.ecoFeedback {object} the JSON for the status structure of a single device
- * @param currentDeviceState.spinningSpeed {object} the JSON for the status structure of a single device
- * @param currentDeviceState.targetTemperature {object} the JSON for the status structure of a single device
- * @param currentDeviceState.dryingStep {object} the JSON for the status structure of a single device
- * @param currentDeviceState.temperature {object} the JSON for the status structure of a single device
- * @param currentDeviceState.plateStep {object} the JSON for the status structure of a single device
- * @param currentDeviceState.ventilationStep {object} the JSON for the status structure of a single device
- * @param currentDeviceState.batteryLevel {object} the JSON for the status structure of a single device
- * @param currentDeviceState.status {object} the JSON for the status structure of a single device
- * @param currentDeviceState.status {object} the JSON for the status structure of a single device
- * @param currentDeviceState.status {object} the JSON for the status structure of a single device
+ * @param currentDevice {deviceMsg} the entire JSON for the current device
+ * @param currentDeviceState {stateMsg} the JSON for a single device
  */
 async function createStateTree(adapter, path, currentDevice, currentDeviceState) {
     // create for ALL devices
@@ -1035,7 +943,7 @@ async function createStateTree(adapter, path, currentDevice, currentDeviceState)
  *
  * @param adapter {object} link to the adapter instance
  * @param path {string} path where the data point is going to be created
- * @param mieleDevice {object} ident data of the device
+ * @param mieleDevice {devicesMsg} ident data of the device
  */
 async function addDeviceNicknameAction(adapter, path, mieleDevice) {
     // addDeviceNicknameAction - suitable for each and every device
@@ -1083,6 +991,17 @@ async function createStateSignalFailure(adapter, path, value) {
         'boolean',
         'indicator',
     );
+    if (value){
+        const deviceID = path.split('.').pop() || '';
+        await mieleTools.getMieleFailureDetails(adapter, await adapter.getObjectAsync(adapter.namespace), deviceID)
+            .then(failureDetails => {
+                adapter.log.debug(`Received FailureDetails: ${failureDetails}`);
+            })
+            .catch(err => {
+                adapter.log.warn(`getMieleFailureDetails crashed with error: [${err}]`);
+            })
+
+    }
 }
 
 /**
@@ -1230,9 +1149,9 @@ async function createStateSignalDoor(adapter, path, value) {
  *
  * adds the available programs for the given device to the object tree
  *
- * @param adapter link to the adapter instance
- * @param auth Object with authorization information for Miele API
- * @param device The device to query the programs for
+ * @param {object} adapter link to the adapter instance
+ * @param {tokenSet} auth Object with authorization information for Miele API
+ * @param {string} device The device to query the programs for
  */
 async function addPrograms(adapter, auth, device) {
     await sendAPIRequest(
@@ -1377,16 +1296,13 @@ async function createStateDryingStep(adapter, path, value, value_raw) {
  *
  * create the state that shows the estimated ending time of the current running program
  *
- * @param adapter  link to the adapter instance
- * @param path path where the data point is going to be created
- * @param {object} currentDeviceState array that contains the remaining time in format [hours, minutes]
- * @param currentDeviceState.remainingTime array that contains the remaining time in format [hours, minutes]
- * @param {object} currentDeviceState.status  current state of the device
- * @param currentDeviceState.status.value_raw current state of the device
+ * @param {object} adapter  link to the adapter instance
+ * @param {string} path path where the data point is going to be created
+ * @param {stateMsg} currentDeviceState array that contains the remaining time in format [hours, minutes]
  */
 async function createStateEstimatedEndTime(adapter, path, currentDeviceState) {
     if (
-        parseInt(currentDeviceState.status.value_raw) < 2 ||
+        currentDeviceState.status.value_raw < 2 ||
         currentDeviceState.remainingTime[0] + currentDeviceState.remainingTime[1] === 0
     ) {
         adapter.log.debug(`No EstimatedEndTime to show for device ${knownDevices[path].name} (${path})!`);
@@ -1402,9 +1318,13 @@ async function createStateEstimatedEndTime(adapter, path, currentDeviceState) {
         const now = new Date();
         const estimatedEndTime = new Date();
         estimatedEndTime.setMinutes(
-            now.getMinutes() + (currentDeviceState.remainingTime[0] * 60 + currentDeviceState.remainingTime[1] * 1),
+            now.getMinutes() + (currentDeviceState.remainingTime[0] * 60 + currentDeviceState.remainingTime[1]),
         );
-        const timeToShow = estimatedEndTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const timeToShow = estimatedEndTime.toLocaleTimeString(adapter.config.locale, {
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23',
+        });
         await createROState(
             adapter,
             `${path}.estimatedEndTime`,
@@ -1629,7 +1549,7 @@ async function createStatePlateStep(adapter, path, value) {
 /**
  * createStateBatteryLevel
  *
- * create the state that shows the charging level of a builtin battery as a percentage value between 0 .. 100
+ * create the state that shows the charging level of a builtin battery as a percentage value between 0 - 100
  * NEW API 1.0.4
  *
  * @param adapter {object} link to the adapter instance
@@ -1663,7 +1583,7 @@ async function createStateEcoFeedbackWater(adapter, path, ecoFeedback) {
         adapter,
         `${path}.EcoFeedback.currentWaterConsumption`,
         'The amount of water used by the current running program up to the present moment.',
-        ecoFeedback === null ? 0 : ecoFeedback.currentWaterConsumption.value.valueOf() * 1,
+        ecoFeedback === null ? 0 : ecoFeedback.currentWaterConsumption.value.valueOf(),
         ecoFeedback === null ? 'l' : ecoFeedback.currentWaterConsumption.unit,
         'value',
     );
@@ -1692,7 +1612,7 @@ async function createStateEcoFeedbackEnergy(adapter, path, ecoFeedback) {
         adapter,
         `${path}.EcoFeedback.currentEnergyConsumption`,
         'The amount of energy used by the current running program up to the present moment.',
-        ecoFeedback === null ? 0 : ecoFeedback.currentEnergyConsumption.value.valueOf() * 1,
+        ecoFeedback === null ? 0 : ecoFeedback.currentEnergyConsumption.value.valueOf(),
         ecoFeedback === null ? 'kWh' : ecoFeedback.currentEnergyConsumption.unit,
         'value.power.consumption',
     );
@@ -1715,7 +1635,9 @@ async function createStateEcoFeedbackEnergy(adapter, path, ecoFeedback) {
  * @param path                  {string} path where the data point is going to be created
  * @param value                 {object} values to set to the data point
  * @param value.value_localized {string} value to set to the data point
- * @param value.value_raw       {string} raw number value to set to the data point
+ * @param value.key_localized   {string} value to set to the data point
+ * @param value.value_raw       {any} raw number value to set to the data point
+ * @param value.unit            {string} raw number value to set to the data point
  * @param unit                  {string} unit the value is in
  */
 async function createStateSpinningSpeed(adapter, path, value, unit) {
@@ -1742,8 +1664,8 @@ async function createStateSpinningSpeed(adapter, path, value, unit) {
  *
  * create the channel for Actions
  *
- * @param adapter link to the adapter instance
- * @param message the message object as received from miele
+ * @param {object} adapter link to the adapter instance
+ * @param {actionsMsg} message the message object as received from miele
  */
 module.exports.splitMieleActionsMessage = async function (adapter, message) {
     for (const [device, actions] of Object.entries(message)) {
@@ -1760,10 +1682,10 @@ module.exports.splitMieleActionsMessage = async function (adapter, message) {
 /**
  * processes actions message for each device
  *
- * @param adapter Link to the adapter instance
- * @param device Name (mostly serial) of the current device in the device tree
- * @param actions actions object as received from miele, but splitted into single devices
- * @returns
+ * @param {object} adapter Link to the adapter instance
+ * @param {string} device Name (mostly serial) of the current device in the device tree
+ * @param {object} actions actions object as received from miele, but split into single devices
+ * @returns Promise<void>
  */
 async function createDeviceActions(adapter, device, actions) {
     await createChannelActions(adapter, device);
@@ -2100,9 +2022,9 @@ async function createChannelActions(adapter, path) {
 
 /**
  *
- * @param adapter link to the adapter instance
- * @param path path where the state should be created
- * @param currentState current state of this state
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the state should be created
+ * @param {number} currentState current value of this state
  * @returns
  */
 async function createVentilationStepSwitch(adapter, path, currentState) {
@@ -2114,15 +2036,16 @@ async function createVentilationStepSwitch(adapter, path, currentState) {
         'number',
         'level',
         { 0: 'Off', 1: 'Level 1', 2: 'Level 2', 3: 'Level 3', 4: 'Level 4' },
-    );
+    ).catch(error => {
+        adapter.log.warn(`createVentilationStepSwitch: ${error}`);
+    });
 }
 
 /**
  *
- * @param adapter link to the adapter instance
- * @param path path where the state should be created
- * @param currentState current state of this state
- * @returns
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the state should be created
+ * @param {boolean} currentState current value of this state
  */
 async function addPowerSwitch(adapter, path, currentState) {
     await createRWState(
@@ -2133,9 +2056,18 @@ async function addPowerSwitch(adapter, path, currentState) {
         'boolean',
         'switch.power',
         '',
-    );
+    ).catch(error => {
+        adapter.log.warn(`addPowerSwitch: ${error}`);
+    });
 }
 
+/**
+ * Adds a start-button at the given path
+ *
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the state should be created
+ * @param {boolean} data current value of this state
+ */
 async function addStartButton(adapter, path, data) {
     createOrExtendObject(
         adapter,
@@ -2155,6 +2087,13 @@ async function addStartButton(adapter, path, data) {
     );
 }
 
+/**
+ * Adds a stop-button at the given path
+ *
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the state should be created
+ * @param {boolean} data current value of this state
+ */
 async function addStopButton(adapter, path, data) {
     createOrExtendObject(
         adapter,
@@ -2174,6 +2113,13 @@ async function addStopButton(adapter, path, data) {
     );
 }
 
+/**
+ * Adds a pause-button at the given path
+ *
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the state should be created
+ * @param {boolean} data current value of this state
+ */
 async function addPauseButton(adapter, path, data) {
     createOrExtendObject(
         adapter,
@@ -2193,6 +2139,13 @@ async function addPauseButton(adapter, path, data) {
     );
 }
 
+/**
+ * Adds a light-switch at the given path
+ *
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path path where the state should be created
+ * @param {boolean} currentState current value of this state
+ */
 async function addLightSwitch(adapter, path, currentState) {
     await createRWState(
         adapter,
@@ -2201,8 +2154,10 @@ async function addLightSwitch(adapter, path, currentState) {
         currentState,
         'boolean',
         'switch',
-        '',
-    );
+        {},
+    ).catch(error => {
+        adapter.log.warn(`addLightSwitch: ${error}`);
+    });
 }
 
 /**
@@ -2214,7 +2169,7 @@ async function addLightSwitch(adapter, path, currentState) {
  * @param path {string} path where the data point is going to be created
  */
 async function createChannelIdent(adapter, path) {
-    await createOrExtendObject(
+    createOrExtendObject(
         adapter,
         path,
         {
@@ -2241,7 +2196,7 @@ async function createChannelIdent(adapter, path) {
  * @param path {string} path where the data point is going to be created
  */
 async function createChannelEcoFeedback(adapter, path) {
-    await createOrExtendObject(
+    createOrExtendObject(
         adapter,
         `${path}.EcoFeedback`,
         {
@@ -2270,7 +2225,9 @@ async function createChannelEcoFeedback(adapter, path) {
  * @param value {string} value to set to the data point
  */
 async function createString(adapter, path, description, value) {
-    await createROState(adapter, path, description, value, 'string', 'text');
+    await createROState(adapter, path, description, value, 'string', 'text').catch(error => {
+        adapter.log.warn(`createString: ${error}`);
+    });
 }
 
 /**
@@ -2278,27 +2235,28 @@ async function createString(adapter, path, description, value) {
  *
  * Adds a read only state of various type to the device tree
  *
- * @param adapter link to the adapter instance
- * @param path  path where the data point is going to be created
- * @param description description of the data point
- * @param type valid type of this state
- * @param role valid role of this state
- * @param value value to set to the data point
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path  path where the data point is going to be created
+ * @param {string} description description of the data point
+ * @param {string} type valid type of this state
+ * @param {string} role valid role of this state
+ * @param {any} value value to set to the data point
  */
 async function createROState(adapter, path, description, value, type, role) {
-    if (typeof value === 'undefined') {
-        return;
+    try {
+        createOrExtendObject(
+            adapter,
+            path,
+            {
+                type: 'state',
+                common: { name: description, read: true, write: false, role: role, type: type },
+                native: {},
+            },
+            value,
+        );
+    } catch (err) {
+        adapter.log.warn(`createROState: ${err}`);
     }
-    createOrExtendObject(
-        adapter,
-        path,
-        {
-            type: 'state',
-            common: { name: description, read: true, write: false, role: role, type: type },
-            native: {},
-        },
-        value,
-    );
 }
 
 /**
@@ -2306,43 +2264,44 @@ async function createROState(adapter, path, description, value, type, role) {
  *
  * Adds a read/write state of various type to the device tree
  *
- * @param adapter link to the adapter instance
- * @param path  path where the data point is going to be created
- * @param description description of the data point
- * @param type valid type of this state
- * @param role valid role of this state
- * @param states valid states object for this switch
- * @param value value to set to the data point
+ * @param {object} adapter link to the adapter instance
+ * @param {string} path  path where the data point is going to be created
+ * @param {string} description description of the data point
+ * @param {string} type valid type of this state
+ * @param {string} role valid role of this state
+ * @param {object} states valid states object for this switch
+ * @param {any} value value to set to the data point
  */
 async function createRWState(adapter, path, description, value, type, role, states) {
-    if (typeof value === 'undefined') {
-        return;
+    try {
+        const commonObj = {};
+        commonObj.name = description;
+        commonObj.read = true;
+        commonObj.write = true;
+        commonObj.role = role;
+        commonObj.type = type;
+        if (states) {
+            commonObj.states = states;
+        }
+        createOrExtendObject(
+            adapter,
+            path,
+            {
+                type: 'state',
+                common: commonObj,
+                native: {},
+            },
+            value,
+        );
+    } catch (err) {
+        adapter.log.error(`createRWState: ${err}`);
     }
-    const commonObj = {};
-    commonObj.name = description;
-    commonObj.read = true;
-    commonObj.write = true;
-    commonObj.role = role;
-    commonObj.type = type;
-    if (states) {
-        commonObj.states = states;
-    }
-    createOrExtendObject(
-        adapter,
-        path,
-        {
-            type: 'state',
-            common: commonObj,
-            native: {},
-        },
-        value,
-    );
 }
 
 /**
  * Function createNumber
  *
- * Adds a number data point to the device tree
+ * Adds a number-type data point to the device tree
  * Unit "Celsius" will be converted to "°C" and "Fahrenheit" to "°F"
  *
  * @param adapter {object} link to the adapter instance
@@ -2353,12 +2312,6 @@ async function createRWState(adapter, path, description, value, type, role, stat
  * @param role {string} role to set to the data point (default: text)
  */
 async function createNumber(adapter, path, description, value, unit, role) {
-    //adapter.log.debug('[createNumber]: Path['+ path +'] Value[' + value + '] Unit[' + unit + ']');
-    // get back to calling function if there is no valid value given.
-    if (typeof value === 'undefined' || value === -32768 || value == null) {
-        adapter.log.debug(`[createNumber]: invalid value (${value}) detected. Skipping...`);
-        return;
-    }
     role = role || 'value';
     switch (unit) {
         case 'Celsius':
@@ -2392,7 +2345,7 @@ async function createNumber(adapter, path, description, value, unit, role) {
  * @param role {string} role to set to the data point (default: text)
  */
 async function createTime(adapter, path, description, value, role) {
-    await createOrExtendObject(
+    createOrExtendObject(
         adapter,
         path,
         {
@@ -2416,25 +2369,29 @@ async function createTime(adapter, path, description, value, role) {
  * Updates an existing object (id) or creates it if not existing.
  * In case id and name are equal, it will only set it's new state
  *
- * @param adapter link to the adapters instance
- * @param id path/id of datapoint to create
- * @param objData details to the datapoint to be created (Device, channel, state, ...)
- * @param value value of the datapoint
+ * @param {object} adapter link to the adapters instance
+ * @param {string} id path/id of datapoint to create
+ * @param {object} objData details to the datapoint to be created (Device, channel, state, ...)
+ * @param {any} value value of the datapoint
  */
 function createOrExtendObject(adapter, id, objData, value) {
+    const isState = objData.type === 'state';
+    if (isState && (typeof value === 'undefined' || value === -32768 || value === null)) {
+        adapter.log.debug(`createOrExtendObject: no valid value (${value}) given for [${id}] - skipping...`);
+        return;
+    }
     adapter.getObject(id, function (err, oldObj) {
         if (!err && oldObj) {
-            // todo must be: objData.common.name === oldObj.common.name
             if (objData.common.name === oldObj.common.name) {
-                adapter.setState(id, value, true);
+                isState && adapter.setState(id, value, true);
             } else {
                 adapter.extendObject(id, objData, () => {
-                    adapter.setState(id, value, true);
+                    isState && adapter.setState(id, value, true);
                 });
             }
         } else {
             adapter.setObjectNotExists(id, objData, () => {
-                adapter.setState(id, value, true);
+                isState && adapter.setState(id, value, true);
             });
         }
     });
